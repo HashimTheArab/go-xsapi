@@ -198,3 +198,51 @@ func TestUnexpectedStatusWithoutReason(t *testing.T) {
 		t.Fatalf("Error() = %q, want %q", got, want)
 	}
 }
+
+// XSTS can name the reason only in the body's XErr field, even past the 1 KiB Body preview.
+func TestUnexpectedStatusReadsReasonFromBody(t *testing.T) {
+	for name, body := range map[string]string{
+		"short":       `{"Identity":"0","XErr":2148916229,"Message":""}`,
+		"longMessage": `{"Identity":"0","XErr":2148916229,"Message":"` + strings.Repeat("x", 2048) + `"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			resp := &http.Response{
+				Status:     "401 Unauthorized",
+				StatusCode: http.StatusUnauthorized,
+				Header:     http.Header{},
+				Body:       io.NopCloser(strings.NewReader(body)),
+				Request:    &http.Request{Method: http.MethodPost, URL: &url.URL{Scheme: "https", Host: "xsts.auth.xboxlive.com", Path: "/xsts/authorize"}},
+			}
+			err := xal.UnexpectedStatus(resp)
+			if err.XErr != 0x8015DC05 || len(err.Body) != min(len(body), 1<<10) {
+				t.Fatalf("XErr = %#x, len(Body) = %d", err.XErr, len(err.Body))
+			}
+			if rest, readErr := io.ReadAll(resp.Body); readErr != nil || string(rest) != body {
+				t.Fatalf("body after UnexpectedStatus has %d bytes, %v", len(rest), readErr)
+			}
+		})
+	}
+}
+
+// With X-Err in the header, a stalled body is read no further than the Body preview.
+func TestUnexpectedStatusWithHeaderReadsOnlyPreview(t *testing.T) {
+	preview := strings.Repeat("x", 1<<10)
+	resp := &http.Response{
+		Status:     "401 Unauthorized",
+		StatusCode: http.StatusUnauthorized,
+		Header:     http.Header{"X-Err": []string{"2148916229"}},
+		Body:       io.NopCloser(io.MultiReader(strings.NewReader(preview), stallReader{t})),
+		Request:    &http.Request{Method: http.MethodPost, URL: &url.URL{Scheme: "https", Host: "xsts.auth.xboxlive.com", Path: "/xsts/authorize"}},
+	}
+	if err := xal.UnexpectedStatus(resp); err.XErr != 0x8015DC05 || string(err.Body) != preview {
+		t.Fatalf("XErr = %#x, len(Body) = %d", err.XErr, len(err.Body))
+	}
+}
+
+// stallReader stands in for a body that never sends more.
+type stallReader struct{ t *testing.T }
+
+func (r stallReader) Read([]byte) (int, error) {
+	r.t.Error("read past the Body preview")
+	return 0, io.EOF
+}

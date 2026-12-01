@@ -2,6 +2,7 @@ package xal
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,15 +16,18 @@ type StatusError struct {
 	URL        string
 	Status     string
 	StatusCode int
-	// XErr is the numeric Xbox error code from the 'X-Err' response header, or 0 if absent.
+	// XErr is the numeric Xbox error code from the 'X-Err' response header, or from
+	// the body's XErr field when XSTS sends it only there; 0 if absent.
 	XErr uint32
 	// Body is the first 1 KiB of the response body. Error omits it because
 	// Sisu error bodies can carry tokens.
 	Body []byte
 }
 
-// maxStatusErrorBody bounds how much of an error response body is kept.
-const maxStatusErrorBody = 1 << 10
+const (
+	maxStatusErrorBody = 1 << 10  // kept in StatusError.Body
+	maxStatusErrorRead = 64 << 10 // read only without X-Err, to find the body's XErr past that preview
+)
 
 func (e *StatusError) Error() string {
 	if e == nil {
@@ -53,9 +57,19 @@ func UnexpectedStatus(resp *http.Response) *StatusError {
 		err.XErr = uint32(n)
 	}
 	if resp.Body != nil {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxStatusErrorBody))
+		limit := int64(maxStatusErrorRead)
+		if err.XErr != 0 {
+			limit = maxStatusErrorBody
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, limit))
 		if len(body) > 0 {
-			err.Body = body
+			err.Body = bytes.Clone(body[:min(len(body), maxStatusErrorBody)])
+		}
+		if err.XErr == 0 {
+			var reason struct{ XErr uint32 }
+			if json.Unmarshal(body, &reason) == nil {
+				err.XErr = reason.XErr
+			}
 		}
 		resp.Body = struct {
 			io.Reader
