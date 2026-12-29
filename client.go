@@ -481,6 +481,13 @@ func (r lazyRTA) Unsubscribe(ctx context.Context, sub *rta.Subscription) error {
 	return conn.Unsubscribe(ctx, sub)
 }
 
+// Reconnect replaces the current RTA connection's WebSocket.
+func (r lazyRTA) Reconnect(ctx context.Context) error {
+	return r.client.RTA().Reconnect(ctx)
+}
+
+var _ rta.Reconnector = lazyRTA{}
+
 // AcceptLanguage returns a [internal.RequestOption] that appends the given
 // language tags to the 'Accept-Language' header on outgoing requests,
 // preserving any tags already present in the header.
