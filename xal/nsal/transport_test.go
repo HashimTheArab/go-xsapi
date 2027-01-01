@@ -384,10 +384,38 @@ func mustGenerateKey(t *testing.T) *ecdsa.PrivateKey {
 
 type trackingBody struct {
 	io.ReadCloser
-	closed bool
+	closed     bool
+	closeCount int
 }
 
 func (b *trackingBody) Close() error {
 	b.closed = true
+	b.closeCount++
 	return b.ReadCloser.Close()
+}
+
+// Transport must not close req.Body twice when Signature is excluded and req.Body passes through to Base.
+func TestTransportRoundTripWithoutSignatureClosesBodyOnce(t *testing.T) {
+	key := mustGenerateKey(t)
+	src := &transportTokenSource{token: authorizationToken("token"), proofKey: key}
+	body := &trackingBody{ReadCloser: io.NopCloser(strings.NewReader("payload"))}
+	transport := &Transport{
+		Base: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			_ = req.Body.Close()
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		}),
+		Resolver: testResolver(src),
+	}
+	req, err := http.NewRequest(http.MethodPost, "https://multiplayer.minecraft.net/authentication", body)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	resp, err := transport.RoundTrip(WithoutAuthHeaders(req, "Signature"))
+	if err != nil {
+		t.Fatalf("RoundTrip: %v", err)
+	}
+	_ = resp.Body.Close()
+	if body.closeCount != 1 {
+		t.Fatalf("body close count = %d, want 1", body.closeCount)
+	}
 }

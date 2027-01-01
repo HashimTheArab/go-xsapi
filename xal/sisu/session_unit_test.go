@@ -308,3 +308,75 @@ func (s staticDeviceTokenSource) DeviceToken(context.Context) (*xasd.Token, erro
 func (s staticDeviceTokenSource) ProofKey() *ecdsa.PrivateKey {
 	return s.proofKey
 }
+
+// Reusing one Snapshot across two Sessions must not alias their mutable XSTSTokens maps.
+func TestSnapshotRestorationClonesXSTSTokensMap(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	dev := staticDeviceTokenSource{
+		token:    &xasd.Token{Token: "dev", NotAfter: time.Now().Add(time.Hour)},
+		proofKey: key,
+	}
+	snap := &Snapshot{
+		XSTSTokens: map[string]*xsts.Token{defaultRelyingParty: validXSTSToken("initial")},
+	}
+	s1 := (Config{}).New(staticMSATokenSource{}, &SessionConfig{DeviceTokenSource: dev, Snapshot: snap})
+	s2 := (Config{}).New(staticMSATokenSource{}, &SessionConfig{DeviceTokenSource: dev, Snapshot: snap})
+	s1.xsts["https://other.example/"] = validXSTSToken("other")
+	if _, leaked := s2.xsts["https://other.example/"]; leaked {
+		t.Fatal("mutating s1.xsts mutated s2.xsts via shared Snapshot map")
+	}
+}
+
+// accountCreationRequired must reject JSON null without panicking, honor RedirectURI, and allow custom redirect/state.
+func TestAccountCreationRequiredNilAndRedirect(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	dev := &xasd.Token{
+		Token:         "dev",
+		NotAfter:      time.Now().Add(time.Hour),
+		DisplayClaims: xasd.DisplayClaims{DeviceInfo: xasd.DeviceInfo{DeviceID: "abcd"}},
+	}
+
+	nullResp := &http.Response{
+		StatusCode: http.StatusUnauthorized,
+		Header:     http.Header{"X-Sessionid": {"sess-1"}},
+		Body:       io.NopCloser(strings.NewReader("null")),
+	}
+	if _, err := accountCreationRequired(nullResp, dev, key, "ms-xal-1://auth"); err == nil {
+		t.Fatal("expected error for JSON null body")
+	}
+
+	okResp := &http.Response{
+		StatusCode: http.StatusUnauthorized,
+		Header:     http.Header{"X-Sessionid": {"sess-1"}},
+		Body:       io.NopCloser(strings.NewReader(`{"WebPage":"https://sisu.xboxlive.com/client/v68/create"}`)),
+	}
+	acct, err := accountCreationRequired(okResp, dev, key, "ms-xal-1://auth")
+	if err != nil {
+		t.Fatalf("accountCreationRequired: %v", err)
+	}
+	if got := acct.SignupURL.Query().Get("redirect"); got != "ms-xal-1://auth" {
+		t.Fatalf("redirect = %q, want ms-xal-1://auth", got)
+	}
+	custom := acct.SignupURLFor("ms-xal-2://auth", "st-42")
+	if custom.Query().Get("redirect") != "ms-xal-2://auth" || custom.Query().Get("state") != "st-42" {
+		t.Fatalf("SignupURLFor query = %q", custom.RawQuery)
+	}
+	if acct.SignupURL.Query().Get("state") != "" {
+		t.Fatal("SignupURLFor mutated original SignupURL")
+	}
+}
+
+// WebPageError.Error must never leak the signed URL.
+func TestWebPageErrorDoesNotExposeURL(t *testing.T) {
+	u, _ := url.Parse("https://sisu.xboxlive.com/remediate?sig=topsecret")
+	got := (&WebPageError{Code: ErrorCodeTermsOfUseNotAccepted, URL: u}).Error()
+	if strings.Contains(got, "topsecret") {
+		t.Fatalf("WebPageError.Error() leaked URL: %q", got)
+	}
+}

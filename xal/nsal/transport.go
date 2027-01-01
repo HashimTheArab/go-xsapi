@@ -86,10 +86,14 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 	}
 
+	if req2.Body == req.Body {
+		reqBodyClosed = true
+	}
 	resp, err := t.baseTransport().RoundTrip(req2)
 	if err != nil {
 		return nil, err
 	}
+	timestamp.Update(resp.Header)
 	if invalidator, ok := t.Resolver.src.(TokenInvalidator); ok && tokenExpired(resp) {
 		invalidator.InvalidateXSTSToken(endpoint.RelyingParty, token)
 	}
