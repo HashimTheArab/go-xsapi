@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -378,5 +379,61 @@ func TestWebPageErrorDoesNotExposeURL(t *testing.T) {
 	got := (&WebPageError{Code: ErrorCodeTermsOfUseNotAccepted, URL: u}).Error()
 	if strings.Contains(got, "topsecret") {
 		t.Fatalf("WebPageError.Error() leaked URL: %q", got)
+	}
+}
+
+// A context client, which xsapi.Client always injects, must only replace the session's default client.
+func TestSessionConfiguredHTTPClientOverridesContextClient(t *testing.T) {
+	validUntil := time.Now().Add(time.Hour)
+	recordingClient := func(hosts *[]string) *http.Client {
+		return &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			*hosts = append(*hosts, req.URL.Host)
+			body := `{"NotAfter":"` + validUntil.Format(time.RFC3339) + `","Token":"token","DisplayClaims":`
+			switch req.URL.Host {
+			case "device.auth.xboxlive.com":
+				body += `{"xdi":{"did":"device"}}}`
+			case "xsts.auth.xboxlive.com":
+				body += `{"xui":[{"uhs":"user"}]}}`
+			default:
+				return nil, errors.New("unexpected request URL: " + req.URL.String())
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(body)),
+				Request:    req,
+			}, nil
+		})}
+	}
+	authHosts := []string{"device.auth.xboxlive.com", "xsts.auth.xboxlive.com"}
+
+	for name, tc := range map[string]struct {
+		configured                  bool
+		wantConfigured, wantContext []string
+	}{
+		"configured client wins":      {configured: true, wantConfigured: authHosts},
+		"context client over default": {wantContext: authHosts},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var configuredHosts, contextHosts []string
+			sc := &SessionConfig{}
+			if tc.configured {
+				sc.HTTPClient = recordingClient(&configuredHosts)
+			}
+			session := (Config{Config: xal.Config{Device: xal.Device{Type: xal.DeviceTypeAndroid}}}).New(staticMSATokenSource{}, sc)
+			session.title = &xast.Token{Token: "title-token", NotAfter: validUntil}
+			session.user = &xasu.Token{Token: "user-token", NotAfter: validUntil}
+
+			ctx := context.WithValue(context.Background(), xal.HTTPClient, recordingClient(&contextHosts))
+			if _, err := session.XSTSToken(ctx, "https://example.com/"); err != nil {
+				t.Errorf("XSTSToken: %v", err)
+			}
+			if !slices.Equal(configuredHosts, tc.wantConfigured) {
+				t.Errorf("configured client hosts = %v, want %v", configuredHosts, tc.wantConfigured)
+			}
+			if !slices.Equal(contextHosts, tc.wantContext) {
+				t.Errorf("context client hosts = %v, want %v", contextHosts, tc.wantContext)
+			}
+		})
 	}
 }

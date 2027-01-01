@@ -34,10 +34,11 @@ func (conf Config) New(src oauth2.TokenSource, sc *SessionConfig) *Session {
 	}
 
 	s := &Session{
-		config: conf,
-		msa:    src,
-		device: sc.DeviceTokenSource,
-		client: sc.HTTPClient,
+		config:           conf,
+		msa:              src,
+		device:           sc.DeviceTokenSource,
+		client:           sc.HTTPClient,
+		clientConfigured: sc.HTTPClient != nil,
 	}
 	if c := sc.Snapshot; c != nil {
 		if sc.DeviceTokenSource == nil {
@@ -78,6 +79,7 @@ type SessionConfig struct {
 	DeviceTokenSource xasd.TokenSource
 
 	// HTTPClient is the HTTP client used to make requests.
+	// It takes priority over a client stored in the context under [xal.HTTPClient].
 	// If not present, a default client with a request timeout will be used instead.
 	HTTPClient *http.Client
 }
@@ -162,13 +164,17 @@ type Session struct {
 
 	// client is the HTTP client used to make authentication requests.
 	client *http.Client
+	// clientConfigured reports whether client came from SessionConfig.HTTPClient.
+	clientConfigured bool
 }
 
+// clientContext attaches the session client for token and NSAL requests. A context
+// client only wins over the default: xsapi.Client always injects its own.
 func (s *Session) clientContext(ctx context.Context) context.Context {
 	if s.client == nil {
 		return ctx
 	}
-	if existing, _ := ctx.Value(xal.HTTPClient).(*http.Client); existing != nil {
+	if existing, _ := ctx.Value(xal.HTTPClient).(*http.Client); existing != nil && !s.clientConfigured {
 		return ctx
 	}
 	return context.WithValue(ctx, xal.HTTPClient, s.client)
