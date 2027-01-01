@@ -39,16 +39,14 @@ func Default(ctx context.Context) (*TitleData, error) {
 			defaultTitleMu.Unlock()
 			select {
 			case <-req.done:
-				if req.err != nil {
-					if titleLoadCanceled(req.err) {
-						if err := ctx.Err(); err != nil {
-							return nil, err
-						}
-						continue
-					}
-					return nil, req.err
+				if req.err == nil {
+					return req.title, nil
 				}
-				return req.title, nil
+				// The failure may be specific to the loader's context or HTTP client, so retry with ours.
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				continue
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}

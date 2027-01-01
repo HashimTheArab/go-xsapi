@@ -495,3 +495,53 @@ func TestSessionAuthorizeUsesContextHTTPClientAndSnapshotPreservesTokens(t *test
 		t.Fatalf("authorizeCalls=%d xstsCalls=%d, want 1 and 1", authorizeCalls, xstsCalls)
 	}
 }
+
+// A default XSTS refresh must replace a restored session's expired title and user tokens in the next Snapshot.
+func TestSnapshotReplacesExpiredTokensAfterDefaultXSTSRefresh(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	validUntil := time.Now().Add(time.Hour)
+	expired := time.Now().Add(-time.Hour)
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		var body string
+		switch req.URL.Host {
+		case "title.mgt.xboxlive.com":
+			body = `{"EndPoints":[{"Protocol":"https","Host":"*.xboxlive.com","HostType":"wildcard","RelyingParty":"http://xboxlive.com"}]}`
+		case "sisu.xboxlive.com":
+			until := validUntil.UTC().Format(time.RFC3339Nano)
+			body = `{"TitleToken":{"NotAfter":"` + until + `","Token":"title-new"},"UserToken":{"NotAfter":"` + until + `","Token":"user-new"},"AuthorizationToken":{"NotAfter":"` + until + `","Token":"xsts-new","DisplayClaims":{"xui":[{"uhs":"u1"}]}}}`
+		default:
+			return nil, errors.New("unexpected URL: " + req.URL.String())
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+	})}
+
+	for _, tt := range []struct {
+		name                string
+		titleUntil          time.Time
+		wantTitle, wantUser string
+	}{
+		{name: "both expired", titleUntil: expired, wantTitle: "title-new", wantUser: "user-new"},
+		{name: "valid title kept", titleUntil: validUntil, wantTitle: "title-old", wantUser: "user-new"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := (Config{}).New(staticMSATokenSource{}, &SessionConfig{
+				DeviceTokenSource: staticDeviceTokenSource{token: &xasd.Token{Token: "dev", NotAfter: validUntil}, proofKey: key},
+				HTTPClient:        client,
+				Snapshot: &Snapshot{
+					TitleToken: &xast.Token{Token: "title-old", NotAfter: tt.titleUntil},
+					UserToken:  &xasu.Token{Token: "user-old", NotAfter: expired},
+				},
+			})
+			if _, err := s.XSTSToken(t.Context(), defaultRelyingParty); err != nil {
+				t.Fatalf("XSTSToken: %v", err)
+			}
+			snap := s.Snapshot()
+			if snap.TitleToken.Token != tt.wantTitle || snap.UserToken.Token != tt.wantUser {
+				t.Fatalf("Snapshot title=%q user=%q, want %q and %q", snap.TitleToken.Token, snap.UserToken.Token, tt.wantTitle, tt.wantUser)
+			}
+		})
+	}
+}

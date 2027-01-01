@@ -249,10 +249,11 @@ func (s *Session) Snapshot() *Snapshot {
 	s.respMu.Lock()
 	title, user := s.title, s.user
 	if s.resp != nil {
-		if title == nil {
+		// A default XSTS refresh renews resp without touching the cached title and user tokens.
+		if !title.Valid() {
 			title = s.resp.TitleToken
 		}
-		if user == nil {
+		if !user.Valid() {
 			user = s.resp.UserToken
 		}
 	}
