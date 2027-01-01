@@ -239,16 +239,28 @@ func (s *Session) UserToken(ctx context.Context) (*xasu.Token, error) {
 // The returned Snapshot may be persisted and later supplied via
 // SessionConfig to resume the session.
 func (s *Session) Snapshot() *Snapshot {
-	// Lock/unlock mutexes in correct order to avoid ABBA deadlocks.
+	// Lock/unlock mutexes in correct order (xstsMu -> tokenMu -> respMu) to avoid ABBA deadlocks.
 	s.xstsMu.Lock()
 	defer s.xstsMu.Unlock()
 
 	s.tokenMu.Lock()
 	defer s.tokenMu.Unlock()
 
+	s.respMu.Lock()
+	title, user := s.title, s.user
+	if s.resp != nil {
+		if title == nil {
+			title = s.resp.TitleToken
+		}
+		if user == nil {
+			user = s.resp.UserToken
+		}
+	}
+	s.respMu.Unlock()
+
 	return &Snapshot{
-		TitleToken: s.title,
-		UserToken:  s.user,
+		TitleToken: title,
+		UserToken:  user,
 		XSTSTokens: maps.Clone(s.xsts),
 	}
 }
@@ -436,7 +448,7 @@ func (s *Session) authorize(ctx context.Context) (*authorizationResponse, error)
 		return nil, fmt.Errorf("xal/sisu: sign request: %w", err)
 	}
 
-	resp, err := s.client.Do(req)
+	resp, err := xal.ContextClient(s.clientContext(ctx)).Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -461,7 +473,7 @@ func (s *Session) authorize(ctx context.Context) (*authorizationResponse, error)
 			code := ErrorCode(statusErr.XErr)
 			//noinspection GoDirectComparisonOfErrors
 			if code == ErrorCodeAccountCreationRequired {
-				acct, err := accountCreationRequired(resp, device, proofKey, s.config.RedirectURI)
+				acct, err := accountCreationRequired(resp, device, proofKey, "")
 				if err != nil {
 					errs = append(errs, fmt.Errorf("generate account creation URL: %w", err))
 				} else {
@@ -469,7 +481,7 @@ func (s *Session) authorize(ctx context.Context) (*authorizationResponse, error)
 					return nil, errors.Join(errs...)
 				}
 			} else if resp.Header.Get("X-SessionId") != "" {
-				if u, err := signedWebPageURL(resp, device, proofKey, s.config.RedirectURI); err == nil {
+				if u, err := signedWebPageURL(resp, device, proofKey, ""); err == nil {
 					errs = append(errs, &WebPageError{Code: code, URL: u})
 				}
 			}
@@ -676,6 +688,15 @@ type AccountCreationRequiredError struct {
 // Error implements the error interface.
 func (e *AccountCreationRequiredError) Error() string {
 	return "xal/sisu: Xbox Live account not linked to Microsoft Account; inspect AccountCreationRequiredError.SignupURL to continue account creation"
+}
+
+// Unwrap exposes AccountCreationRequiredError as a WebPageError so callers handling
+// interactive SISU remediation pages can inspect all signed web pages through one type.
+func (e *AccountCreationRequiredError) Unwrap() error {
+	if e == nil || e.SignupURL == nil {
+		return nil
+	}
+	return &WebPageError{Code: ErrorCodeAccountCreationRequired, URL: e.SignupURL}
 }
 
 // SignupURLFor returns a copy of SignupURL with custom redirect and optional state query parameters.

@@ -357,12 +357,16 @@ func TestAccountCreationRequiredNilAndRedirect(t *testing.T) {
 		Header:     http.Header{"X-Sessionid": {"sess-1"}},
 		Body:       io.NopCloser(strings.NewReader(`{"WebPage":"https://sisu.xboxlive.com/client/v68/create"}`)),
 	}
-	acct, err := accountCreationRequired(okResp, dev, key, "ms-xal-1://auth")
+	acct, err := accountCreationRequired(okResp, dev, key, "")
 	if err != nil {
 		t.Fatalf("accountCreationRequired: %v", err)
 	}
-	if got := acct.SignupURL.Query().Get("redirect"); got != "ms-xal-1://auth" {
-		t.Fatalf("redirect = %q, want ms-xal-1://auth", got)
+	if got := acct.SignupURL.Query().Get("redirect"); got != defaultSISURedirectURI {
+		t.Fatalf("redirect = %q, want %q", got, defaultSISURedirectURI)
+	}
+	var wp *WebPageError
+	if !errors.As(acct, &wp) || wp.Code != ErrorCodeAccountCreationRequired || wp.URL != acct.SignupURL {
+		t.Fatalf("AccountCreationRequiredError did not unwrap to WebPageError: %+v", wp)
 	}
 	custom := acct.SignupURLFor("ms-xal-2://auth", "st-42")
 	if custom.Query().Get("redirect") != "ms-xal-2://auth" || custom.Query().Get("state") != "st-42" {
@@ -435,5 +439,59 @@ func TestSessionConfiguredHTTPClientOverridesContextClient(t *testing.T) {
 				t.Errorf("context client hosts = %v, want %v", contextHosts, tc.wantContext)
 			}
 		})
+	}
+}
+
+// Session.authorize must honor a context xal.HTTPClient when SessionConfig.HTTPClient is unset,
+// and Session.Snapshot must preserve TitleToken and UserToken populated by authorize().
+func TestSessionAuthorizeUsesContextHTTPClientAndSnapshotPreservesTokens(t *testing.T) {
+	validUntil := time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)
+	var authorizeCalls, xstsCalls int
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		var body string
+		switch req.URL.Host {
+		case "device.auth.xboxlive.com":
+			body = `{"NotAfter":"` + validUntil + `","Token":"dev-tok","DisplayClaims":{"xdi":{"did":"D1"}}}`
+		case "title.mgt.xboxlive.com":
+			body = `{"EndPoints":[{"Protocol":"https","Host":"*.xboxlive.com","HostType":"wildcard","RelyingParty":"http://xboxlive.com"}]}`
+		case "sisu.xboxlive.com":
+			authorizeCalls++
+			body = `{"DeviceToken":"dev-tok","TitleToken":{"NotAfter":"` + validUntil + `","Token":"title-tok","DisplayClaims":{"xti":{"tid":"1"}}},"UserToken":{"NotAfter":"` + validUntil + `","Token":"user-tok","DisplayClaims":{"xui":[{"uhs":"u1"}]}},"AuthorizationToken":{"NotAfter":"` + validUntil + `","Token":"xsts-default","DisplayClaims":{"xui":[{"uhs":"u1","gtg":"P","xid":"1"}]}}}`
+		case "xsts.auth.xboxlive.com":
+			xstsCalls++
+			body = `{"NotAfter":"` + validUntil + `","Token":"xsts-other","DisplayClaims":{"xui":[{"uhs":"u1"}]}}`
+		default:
+			return nil, errors.New("unexpected URL: " + req.URL.String())
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Request:    req,
+		}, nil
+	})}
+
+	ctx := context.WithValue(context.Background(), xal.HTTPClient, client)
+	conf := Config{Config: xal.Config{Device: xal.Device{Type: xal.DeviceTypeAndroid}}}
+	s1 := conf.New(staticMSATokenSource{}, &SessionConfig{})
+	if _, err := s1.XSTSToken(ctx, defaultRelyingParty); err != nil {
+		t.Fatalf("s1.XSTSToken(default): %v", err)
+	}
+	if authorizeCalls != 1 {
+		t.Fatalf("authorizeCalls = %d, want 1", authorizeCalls)
+	}
+
+	snap := s1.Snapshot()
+	if snap.TitleToken == nil || snap.UserToken == nil {
+		t.Fatalf("Snapshot dropped TitleToken/UserToken from authorize response: %+v", snap)
+	}
+
+	// A restored session requesting another relying party must use XSTS directly without a second /authorize.
+	s2 := conf.New(staticMSATokenSource{}, &SessionConfig{DeviceTokenSource: s1, Snapshot: snap})
+	if _, err := s2.XSTSToken(ctx, "https://pocket.realms.minecraft.net/"); err != nil {
+		t.Fatalf("s2.XSTSToken(other): %v", err)
+	}
+	if authorizeCalls != 1 || xstsCalls != 1 {
+		t.Fatalf("authorizeCalls=%d xstsCalls=%d, want 1 and 1", authorizeCalls, xstsCalls)
 	}
 }

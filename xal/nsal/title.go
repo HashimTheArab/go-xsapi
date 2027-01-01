@@ -86,7 +86,9 @@ func fetchDefaultTitle(ctx context.Context) (*TitleData, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	timestamp.Update(resp.Header)
+	if resp.Header.Get("Age") == "" {
+		timestamp.Update(resp.Header)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, xal.UnexpectedStatus(resp)
 	}
@@ -141,7 +143,9 @@ func Title(ctx context.Context, token interface{ SetAuthHeader(req *http.Request
 		return nil, err
 	}
 	defer resp.Body.Close()
-	timestamp.Update(resp.Header)
+	if resp.Header.Get("Age") == "" {
+		timestamp.Update(resp.Header)
+	}
 
 	if resp.StatusCode != http.StatusOK {
 		statusErr := xal.UnexpectedStatus(resp)
